@@ -2981,6 +2981,10 @@ async function getAllFull(store) {
   return rows.map((r) => fromRow(store, r));
 }
 
+/* v50: siparişler başka sekmedeyken değişirse liste "eski" işaretlenir; Siparişler'e geçince
+   hafızadan yeniden çizilir (sunucuya istek yok). */
+var v50SipKirli = false;
+function v50SipDegisti() { if (currentView !== "orders") v50SipKirli = true; }
 function upsertLocalStore(store, data) {
   const list = Array.isArray(data) ? data : [data];
   if (!list.length) return;
@@ -2991,7 +2995,7 @@ function upsertLocalStore(store, data) {
     const idx = target.findIndex((x) => x.id === item.id);
     if (idx >= 0) target[idx] = item; else target.push(item);
   }
-  if (store === "orders") sortedOrders = allOrders.slice().sort((a, b) => b.id - a.id);
+  if (store === "orders") { sortedOrders = allOrders.slice().sort((a, b) => b.id - a.id); v50SipDegisti(); }
   if (store === "stockMovements") stockLoaded = true;
   rebuildDerivedIndexes();
 }
@@ -3001,7 +3005,7 @@ function removeLocalStore(store, id) {
   if (!Array.isArray(target)) return;
   const idx = target.findIndex((x) => x.id === id);
   if (idx >= 0) target.splice(idx, 1);
-  if (store === "orders") sortedOrders = allOrders.slice().sort((a, b) => b.id - a.id);
+  if (store === "orders") { sortedOrders = allOrders.slice().sort((a, b) => b.id - a.id); v50SipDegisti(); }
   rebuildDerivedIndexes();
 }
 
@@ -3123,7 +3127,7 @@ function rebuildDerivedIndexes() {
 }
 
 function applyStoreData(store, data) {
-  if (store === "orders") { allOrders = data; sortedOrders = data.slice().sort((a, b) => b.id - a.id); }
+  if (store === "orders") { allOrders = data; sortedOrders = data.slice().sort((a, b) => b.id - a.id); v50SipDegisti(); }
   else if (store === "products") allProducts = data;
   else if (store === "customers") allCustomers = data;
   else if (store === "suppliers") allSuppliers = data;
@@ -3459,6 +3463,7 @@ function applyRemoteOrderChange(c) {
   const idx = allOrders.findIndex((o) => o.id === id);
   if (idx >= 0) allOrders[idx] = incoming;
   else allOrders.push(incoming);
+  v50SipDegisti();
   if (structural) {
     sortedOrders = allOrders.slice().sort((a, b) => b.id - a.id);
     rebuildDerivedIndexes();
@@ -4010,6 +4015,7 @@ function switchView(view) {
   document.getElementById("sidebar").classList.remove("open");
   document.getElementById("sidebarOverlay").classList.remove("open");
   v106BarAktif();
+  if (view === "orders" && v50SipKirli) renderOrdersView();   /* v50: başka sekmedeyken gelen / onaylanan siparişler */
   if (view === "products") renderProductsView();
   if (view === "purchase") { try { v26Ciz(false); } catch (e) { console.warn(e); } }
   if (view === "iadeler") { try { v44Ciz(false); } catch (e) { console.warn(e); } }
@@ -4280,6 +4286,7 @@ function scrollToTopOfView() {
    SİPARİŞLER — RENDER
    ======================================================= */
 function renderOrdersView() {
+  v50SipKirli = false;
   renderOrderTrashButton();
   renderFilterPills();
   renderSummary();
