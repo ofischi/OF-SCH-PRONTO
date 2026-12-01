@@ -3048,6 +3048,22 @@ async function dbPut(store, obj) {
   return saved.id;
 }
 
+/* v51: toplu durum — aynı durum tek istekte kaydedilir (tek kayıt işlemi → Teklif'e tek ve eksiksiz özet, daha az trafik) */
+async function v51DurumToplu(ids, status) {
+  if (!STATUS_LIST.includes(status) || status === "SSH") throw new Error("Geçersiz durum.");
+  const safeIds = Array.from(new Set((ids || []).map((id) => sanitizeNumber(id, { min: 1, max: 100000000, integer: true })).filter(Boolean)));
+  let n = 0;
+  for (let i = 0; i < safeIds.length; i += 200) {
+    await throttleApi();
+    const { data, error } = await supa.from(TABLES.orders).update({ status }).in("id", safeIds.slice(i, i + 200)).select(STORE_COLUMNS.orders);
+    if (error) dbFail("toplu durum", error);
+    liveSend("orders", "UPDATE", data || []);
+    upsertLocalStore("orders", (data || []).map((r) => fromRow("orders", r)));
+    n += (data || []).length;
+  }
+  return n;
+}
+
 // Toplu teslim işleminde tek HTTP isteği kullanılır.
 // Mevcut tekli CRUD davranışına dokunulmaz; yalnızca toplu teslim hızlandırılır.
 
@@ -5778,6 +5794,7 @@ function bindOrderEvents() {
       if ((newStatus === "Teslim Edildi" || newStatus === "İptal") && !(await v32KisiSor(`Toplu durum: ${newStatus}`))) return;
 
       let v105Atla = 0;
+      const degisen = [];   // v51: yalnızca durumu gerçekten değişenler kaydedilir
       for (const order of orders) {
         const oldStatus = order.status;
         if (oldStatus === newStatus) continue;
@@ -5785,6 +5802,7 @@ function bindOrderEvents() {
 
         if(newStatus === "Teslim Edildi" && oldStatus !== "Teslim Edildi"){ const p=getOrderPricing(order); order.description=withOrderMetadata(getOrderDescription(order),getShipmentType(order),p,getOrderConditions(order),todayISO()); }
         order.status = newStatus;
+        degisen.push(order);
       }
 
       rebuildDerivedIndexes();
@@ -5793,11 +5811,19 @@ function bindOrderEvents() {
       showToast(`${orders.length} sipariş güncelleniyor…`);
 
       try {
-        await Promise.all(orders.filter((o) => o.status === newStatus).map((o) => dbPut("orders", o)));
+        let kayit = degisen.length;
+        if (newStatus === "Teslim Edildi") await Promise.all(degisen.map((o) => dbPut("orders", o)));   // teslim notu her siparişte farklı
+        else if (degisen.length) kayit = await v51DurumToplu(degisen.map((o) => o.id), newStatus);
         document.getElementById("bulkStatusSelect").value = "";
-        showToast(`${orders.length - v105Atla} sipariş "${newStatus}" olarak güncellendi.${v105Atla ? ` ${v105Atla} SSH siparişi atlandı (SSH Aç / Kapat ile değişir).` : ""}`);
+        if (kayit < degisen.length) {
+          showToast(`${degisen.length - kayit} sipariş güncellenemedi; liste yenileniyor.`);
+          try { await reloadStore("orders"); renderOrdersView(); } catch (_) {}
+        } else {
+          showToast(`${orders.length - v105Atla} sipariş "${newStatus}" olarak güncellendi.${v105Atla ? ` ${v105Atla} SSH siparişi atlandı (SSH Aç / Kapat ile değişir).` : ""}`);
+        }
       } catch (e) {
-        showToast("Toplu durum güncellemesi sırasında veritabanı hatası oluştu.");
+        showToast("Toplu durum güncellemesi sırasında veritabanı hatası oluştu; liste yenileniyor.");
+        try { await reloadStore("orders"); renderOrdersView(); } catch (_) {}
       }
     });
   });
