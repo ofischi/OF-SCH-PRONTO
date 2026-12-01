@@ -5196,6 +5196,25 @@ function pushOrderDraftItem(item) {
   showToast(`${orderDraftItems.length}. sipariş kalemi eklendi.`);
 }
 
+/* v52: sipariş kaydında müşteri kartı (telefon / adres) ayrı yazılır. Kart yazılamazsa (ör. PRONTO Teklif'e bağlı kart)
+   sipariş yine kaydedilir, uyarı döner; ekrandaki kart yalnız sunucu kabul ederse değişir. */
+async function v52MusteriYaz(ad, tel, adres) {
+  const kayit = allCustomers.find((c) => normName(c.name) === normName(ad));
+  try {
+    if (kayit) {
+      if (kayit.phone === tel && kayit.address === adres) return "";
+      await dbPut("customers", { ...kayit, phone: tel, address: adres });
+    } else {
+      await dbAdd("customers", { name: ad, phone: tel, address: adres, email: "", taxNo: "", notes: "" });
+    }
+    return "";
+  } catch (e) {
+    return /PRONTO Teklif/i.test(String(e && e.message || ""))
+      ? "Müşterinin telefon / adresi PRONTO Teklif'ten değiştirilir; müşteri kartı değişmedi."
+      : "Müşteri kartı güncellenemedi; sipariş kaydedildi.";
+  }
+}
+
 async function saveOrderDraftBatch() {
   if(!orderDraftItems.length){ showToast("Önce en az bir sipariş kalemi ekleyin."); return; }
   if(orderSaveInProgress) return;
@@ -5216,18 +5235,10 @@ async function performSaveOrderDraftBatch(items) {
   const saveBtn=document.getElementById("orderSaveBtn");
   if(saveBtn){saveBtn.disabled=true;saveBtn.textContent="Kaydediliyor...";}
   closeConfirmModal();
+  let kaydedilen=0, fotoHata=0, musteriUyari="";
   try {
     const first=items[0];
-    const existingCustomerRecord=allCustomers.find(c=>normName(c.name)===normName(first.customer));
-    if(existingCustomerRecord){
-      if(existingCustomerRecord.phone!==first.phone || existingCustomerRecord.address!==first.address){
-        existingCustomerRecord.phone=first.phone; existingCustomerRecord.address=first.address;
-        await dbPut("customers",existingCustomerRecord); upsertLocalStore("customers",existingCustomerRecord);
-      }
-    } else {
-      const newCustomer={name:first.customer,phone:first.phone,address:first.address,email:"",taxNo:"",notes:""};
-      const newId=await dbAdd("customers",newCustomer); newCustomer.id=newId; upsertLocalStore("customers",newCustomer);
-    }
+    musteriUyari=await v52MusteriYaz(first.customer, first.phone, first.address);
     for(const item of items){
       const pricingMeta={salePrice:Number(item.salePrice)||0,currency:"TRY",rate:1,vatIncluded:false,vatRate:Number(item.vatRate)||0,purchasePrice:Number(item.purchasePrice)||0};
       const order={
@@ -5239,7 +5250,11 @@ async function performSaveOrderDraftBatch(items) {
       };
       order.createdAt=new Date().toISOString();
       order.id=await dbAdd("orders",order);
-      if(item.photoBlob) await uploadOrderPhoto(order.id,item.photoBlob);
+      // v52: kaydedilen kalem taslaktan hemen çıkar; sonraki kalemde hata olursa tekrar denemede yeniden açılmaz
+      kaydedilen++;
+      orderDraftItems=orderDraftItems.filter(x=>x!==item);
+      if(item.photoPreviewUrl){ try{ URL.revokeObjectURL(item.photoPreviewUrl); }catch(_){} }
+      if(item.photoBlob){ try{ await uploadOrderPhoto(order.id,item.photoBlob); }catch(fe){ fotoHata++; console.warn("Sipariş fotoğrafı yüklenemedi:",fe); } }
     }
     revokeDraftPhotoUrls();
     orderDraftItems=[]; selectedOrderDraftIndex=-1;
@@ -5248,10 +5263,13 @@ async function performSaveOrderDraftBatch(items) {
     orderFormDirty=false;
     closeAllModals();
     renderOrdersView();
-    showToast(`${items.length} sipariş kalemi kaydedildi.`);
+    showToast(`${items.length} sipariş kalemi kaydedildi.`+(fotoHata?` ${fotoHata} fotoğraf yüklenemedi; siparişin detayından tekrar ekleyin.`:"")+(musteriUyari?" "+musteriUyari:""));
   } catch(e){
     console.error("Toplu sipariş kaydetme hatası:",e);
-    showToast("Siparişler kaydedilemedi. Veritabanı bağlantısını kontrol et.");
+    selectedOrderDraftIndex=-1;
+    renderOrderDraftItems();
+    if(kaydedilen){ renderOrdersView(); showToast(`${kaydedilen} kalem kaydedildi, ${items.length-kaydedilen} kalem kaydedilemedi. Listede kalanları tekrar kaydedin (kaydedilenler yeniden açılmaz).`); }
+    else showToast("Siparişler kaydedilemedi. Veritabanı bağlantısını kontrol et.");
   } finally {
     orderSaveInProgress=false;
     if(saveBtn){saveBtn.disabled=false;saveBtn.textContent="Siparişleri Kaydet";}
@@ -5380,7 +5398,6 @@ async function saveOrderFromForm(allowWarnings = false, allowConflict = false) {
   }
 
   if (orderSaveInProgress) return;
-  if (orderSaveInProgress) return;
   orderSaveInProgress = true;
   const saveBtn = document.getElementById("orderSaveBtn");
   if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "Kaydediliyor..."; }
@@ -5389,31 +5406,17 @@ async function saveOrderFromForm(allowWarnings = false, allowConflict = false) {
   // Böylece orders tablosuna yeni kolon eklemeden mevcut veri yapısı korunur.
   const customerPhone = phone;
   const customerAddress = sanitizeText(document.getElementById("f_customerAddress").value, MAX_NOTE_LEN);
-  const existingCustomerRecord = allCustomers.find((c) => normName(c.name) === normName(order.customer));
-  if (existingCustomerRecord) {
-    const customerChanged = existingCustomerRecord.phone !== customerPhone || existingCustomerRecord.address !== customerAddress;
-    if (customerChanged) {
-      existingCustomerRecord.phone = customerPhone;
-      existingCustomerRecord.address = customerAddress;
-      await dbPut("customers", existingCustomerRecord);
-      upsertLocalStore("customers", existingCustomerRecord);
-    }
-  } else {
-    const newCustomer = { name: order.customer, phone: customerPhone, address: customerAddress, email: "", taxNo: "", notes: "" };
-    const newId = await dbAdd("customers", newCustomer);
-    newCustomer.id = newId;
-    upsertLocalStore("customers", newCustomer);
-  }
 
   try {
+    const musteriUyari = await v52MusteriYaz(order.customer, customerPhone, customerAddress);
     if (idVal) {
       order.id = Number(idVal);
       await dbPut("orders", order);
-      showToast("Sipariş güncellendi.");
+      showToast("Sipariş güncellendi." + (musteriUyari ? " " + musteriUyari : ""));
     } else {
       order.createdAt = new Date().toISOString();
       order.id = await dbAdd("orders", order);
-      showToast("Sipariş kaydedildi.");
+      showToast("Sipariş kaydedildi." + (musteriUyari ? " " + musteriUyari : ""));
     }
 
     await applyPendingOrderPhoto(order.id);
@@ -6638,11 +6641,17 @@ function renderShipmentView() {
 
     try {
       await throttleApi();
-      const results=await Promise.all(affectedOrders.map((order)=>supa.from(TABLES.orders).update({description:nextDescriptions.get(order.id)}).eq("id",order.id).select(STORE_COLUMNS.orders).single()));
-      const failed=results.find((result)=>result.error);
-      if(failed) throw failed.error;
-      liveSend("orders", "UPDATE", results.map((result)=>result.data).filter(Boolean));
-      showToast(hidden ? "Sevkiyat grubu gizlendi." : "Sevkiyat grubu geri alındı.");
+      const results=await Promise.all(affectedOrders.map((order)=>supa.from(TABLES.orders).update({description:nextDescriptions.get(order.id)}).eq("id",order.id).select(STORE_COLUMNS.orders).single().then((r)=>r,(error)=>({error}))));
+      // v52: kaydedilenler yayınlanır; kaydedilemeyen siparişler ekranda eski haline döner
+      const ok=results.map((r)=>r&&!r.error&&r.data?r.data:null);
+      if(ok.some(Boolean)){ liveSend("orders", "UPDATE", ok.filter(Boolean)); upsertLocalStore("orders", ok.filter(Boolean).map((r)=>fromRow("orders",r))); }
+      const kalan=affectedOrders.filter((order,i)=>!ok[i]);
+      if(kalan.length){
+        kalan.forEach((order)=>{ const cur=allOrders.find((o)=>o.id===order.id); if(cur) cur.description=oldDescriptions.get(order.id); });
+        renderShipmentView();
+        showToast(kalan.length===affectedOrders.length ? "İşlem kaydedilemedi. Tekrar deneyin." : `${affectedOrders.length-kalan.length} sipariş kaydedildi, ${kalan.length} sipariş kaydedilemedi. Tekrar deneyin.`);
+      } else showToast(hidden ? "Sevkiyat grubu gizlendi." : "Sevkiyat grubu geri alındı.");
+      delete btn.dataset.busy;
     } catch(e) {
       affectedOrders.forEach((order)=>{ order.description=oldDescriptions.get(order.id); });
       renderShipmentView();
