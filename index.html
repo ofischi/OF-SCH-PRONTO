@@ -5397,6 +5397,14 @@ async function saveOrderFromForm(allowWarnings = false, allowConflict = false) {
     }
   }
 
+  // v53: durum burada "Teslim Edildi" / "İptal" yapılınca tek tıkla değiştirmedeki sorular aynen sorulur
+  const v53Eski = oldOrder ? oldOrder.status : null;
+  if (oldOrder && v53Eski !== order.status && (order.status === "Teslim Edildi" || order.status === "İptal")) {
+    if (orderSaveInProgress) return;
+    if (!(await v32KisiSor(`Durum: ${order.status}`))) return;
+    if (order.status === "Teslim Edildi" && !(await v32OdemeOnay(oldOrder))) return;
+  }
+
   if (orderSaveInProgress) return;
   orderSaveInProgress = true;
   const saveBtn = document.getElementById("orderSaveBtn");
@@ -5428,6 +5436,10 @@ async function saveOrderFromForm(allowWarnings = false, allowConflict = false) {
     orderFormDirty = false;
     closeAllModals();
     renderOrdersView();
+    if (idVal && v53Eski !== order.status) {
+      try { v32WaSor(order, order.status); } catch (_) {}
+      if (order.status === "İptal") { try { v33IptalSor(order); } catch (_) {} }
+    }
   } catch (e) {
     console.error("Sipariş kaydetme hatası:", e);
     showToast("Sipariş kaydedilemedi. Veritabanı bağlantısını kontrol et.");
@@ -5795,6 +5807,7 @@ function bindOrderEvents() {
       const orders = ids.map((id) => allOrders.find((o) => o.id === id)).filter(Boolean);
       if (!orders.length) return;
       if ((newStatus === "Teslim Edildi" || newStatus === "İptal") && !(await v32KisiSor(`Toplu durum: ${newStatus}`))) return;
+      if (newStatus === "Teslim Edildi" && !(await v53OdemeToplu(orders.filter((o) => o.status !== newStatus && o.status !== "SSH")))) return;
 
       let v105Atla = 0;
       const degisen = [];   // v51: yalnızca durumu gerçekten değişenler kaydedilir
@@ -5823,6 +5836,7 @@ function bindOrderEvents() {
           try { await reloadStore("orders"); renderOrdersView(); } catch (_) {}
         } else {
           showToast(`${orders.length - v105Atla} sipariş "${newStatus}" olarak güncellendi.${v105Atla ? ` ${v105Atla} SSH siparişi atlandı (SSH Aç / Kapat ile değişir).` : ""}`);
+          if (newStatus === "İptal") v53IptalStok(degisen);
         }
       } catch (e) {
         showToast("Toplu durum güncellemesi sırasında veritabanı hatası oluştu; liste yenileniyor.");
@@ -10700,6 +10714,52 @@ async function v33AlinanYukle() {
   return v33Alinan;
 }
 const v33Depodan = (o) => /DEPO \(STOK\)/i.test(String(o.supplier || ""));
+/* v53: toplu "Teslim Edildi" — kalan ödemesi olan teklifler tek pencerede gösterilir.
+   Teklif başına 1 istek; son 10 dakikada "yine de" denmiş teklif tekrar sorulmaz. */
+async function v53OdemeToplu(orders) {
+  if (!supa) return true;
+  const gr = new Map();
+  for (const o of orders || []) {
+    if (!o || o.teklifId == null) continue;
+    const b = v32OdemeBil.get(o.teklifId); if (b && Date.now() - b < 600000) continue;
+    const k = String(o.teklifId); if (!gr.has(k)) gr.set(k, { id: o.teklifId, orders: [] }); gr.get(k).orders.push(o);
+  }
+  if (!gr.size) return true;
+  const borclu = [];
+  for (const g of Array.from(gr.values()).slice(0, 100)) {
+    try {
+      const { data, error } = await supa.rpc("pronto_teklif_kalan", { p_teklif_id: String(g.id) });
+      if (!error && data && data.var && Number(data.kalan) > 0.005) borclu.push({ g, d: data });
+    } catch (_) {}
+  }
+  if (!borclu.length) return true;
+  return await new Promise((res) => {
+    const m = v98Ov(`<div class="modal-head"><h2>Teslim Edildi olarak işaretlensin mi?</h2><button class="icon-btn" data-x aria-label="Kapat">✕</button></div><div class="modal-body">
+      <div class="v98-warn" style="background:rgba(220,53,69,.08);border-color:rgba(220,53,69,.4)"><b style="font-size:15px">${borclu.length} müşterinin kalan ödemesi var</b>
+        <div class="v98-s" style="margin-top:4px">Ödemeler PRONTO Teklif'ten okunur. Teslimde tahsil ettiyseniz önce Teklif'e ödemeyi girin.</div></div>
+      ${borclu.map(({ g, d }) => `<div class="v98-card" style="margin-top:10px"><b>${escapeHtml(g.orders[0].customer || "")}</b>${d.no ? ` · Sipariş ${escapeHtml(d.no)}` : ""}<div class="v98-s">${g.orders.length} kalem seçili</div>
+        <div style="display:grid;grid-template-columns:1fr auto;gap:2px 16px;margin-top:6px;font-size:14px"><span>Toplam</span><b>${escapeHtml(v26Para(d.genel, d.doviz))}</b><span>Alınan</span><b>${escapeHtml(v26Para(d.alinan, d.doviz))}</b><span style="font-weight:800">Kalan</span><b style="color:#B02A37">${escapeHtml(v26Para(d.kalan, d.doviz))}</b></div></div>`).join("")}</div>
+      <div class="modal-foot"><button class="btn btn-ghost" data-x>Vazgeç</button><button class="btn btn-secondary" data-yine>Yine de teslim edildi</button></div>`);
+    let bitti = false; const son = (v) => { if (bitti) return; bitti = true; clearInterval(iv); if (v) borclu.forEach(({ g }) => v32OdemeBil.set(g.id, Date.now())); try { m.close(); } catch (_) {} res(v); };
+    const iv = setInterval(() => { if (!m.ov.isConnected) son(false); }, 250);
+    m.ov.addEventListener("click", (e) => { if (e.target.closest("[data-yine]")) son(true); else if (e.target.closest("[data-x]")) son(false); });
+  });
+}
+/* v53: toplu "İptal" — tedarikçiden malı gelenler tek listeden stoğa girilir (depodan karşılananlar listelenmez) */
+function v53IptalStok(list) {
+  if (typeof v27Yok !== "undefined" && v27Yok) return;
+  const L = (list || []).filter((o) => o && !v33Depodan(o));
+  if (!L.length) return;
+  if (L.length === 1) { v33IptalSor(L[0]); return; }
+  setTimeout(() => {
+    const m = v98Ov(`<div class="modal-head"><h2>${L.length} sipariş iptal edildi</h2><button class="icon-btn" data-x aria-label="Kapat">✕</button></div><div class="modal-body">
+      <p style="margin:0;font-size:15px"><b>Tedarikçiden malı gelen var mı?</b></p>
+      <p class="v98-s" style="margin:4px 0 12px">Malı gelenler için "Stoğa gir"e dokunun; depo stoğuna girilir. Gelmeyenler için bir şey yapmayın. Sonra da sipariş detayından girebilirsiniz.</p>
+      ${L.slice(0, 200).map((o) => `<div class="v98-card" style="display:flex;gap:10px;align-items:center;margin-bottom:8px"><div style="flex:1;min-width:0"><b>${escapeHtml(orderNo(o))} · ${escapeHtml(o.customer || "")}</b><div class="v98-s">${escapeHtml(o.product || "")} × ${escapeHtml(o.quantity)}${o.supplier ? " · " + escapeHtml(o.supplier) : ""}</div></div><button type="button" class="btn btn-secondary" data-stok="${Number(o.id)}">Stoğa gir</button></div>`).join("")}</div>
+      <div class="modal-foot"><button class="btn btn-primary" data-x>Bitti</button></div>`);
+    m.ov.addEventListener("click", (e) => { const b = e.target.closest("[data-stok]"); if (!b) return; const o = L.find((x) => x.id === Number(b.dataset.stok)); if (o) v33StogaAc(o); });
+  }, 500);
+}
 function v33IptalSor(order) {
   if (!order || v33Depodan(order) || typeof v27Yok !== "undefined" && v27Yok) return;
   setTimeout(() => {
