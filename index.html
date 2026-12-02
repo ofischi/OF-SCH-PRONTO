@@ -3222,19 +3222,21 @@ async function v54Algila() {
   let k = null; try { k = JSON.parse(localStorage.getItem(V54_ALGILA) || "null"); } catch (_) {}
   if (k && typeof k.delta === "boolean" && typeof k.v105 === "boolean" && typeof k.v48 === "boolean") {
     v54AlgilaUygula(k);
-    setTimeout(() => { v54AlgilaDogrula(k).catch(() => {}); }, 3000);
+    if (!(Date.now() - (Number(k.t) || 0) < 86400000)) setTimeout(() => { v54AlgilaDogrula(k).catch(() => {}); }, 3000);   // v55: günde bir doğrulanır
     return;
   }
   const a = await v54AlgilaSor();
-  const t = { delta: a.delta === true, v105: a.v105 === true, v48: a.v48 === true };
+  const t = { delta: a.delta === true, v105: a.v105 === true, v48: a.v48 === true, t: Date.now() };
   v54AlgilaUygula(t);
   if (a.delta !== null && a.v105 !== null && a.v48 !== null) { try { localStorage.setItem(V54_ALGILA, JSON.stringify(t)); } catch (_) {} }
 }
 async function v54AlgilaDogrula(k) {
   const a = await v54AlgilaSor();
-  const t = { delta: a.delta ?? k.delta, v105: a.v105 ?? k.v105, v48: a.v48 ?? k.v48 };
-  if (t.delta === k.delta && t.v105 === k.v105 && t.v48 === k.v48) return;
+  const t = { delta: a.delta ?? k.delta, v105: a.v105 ?? k.v105, v48: a.v48 ?? k.v48, t: Date.now() };
+  const ayni = t.delta === k.delta && t.v105 === k.v105 && t.v48 === k.v48;
+  if (ayni && (a.delta === null || a.v105 === null || a.v48 === null)) return;   // bağlantı yoksa tarih ilerlemez
   try { localStorage.setItem(V54_ALGILA, JSON.stringify(t)); } catch (_) {}
+  if (ayni) return;
   let yenilendi = false; try { yenilendi = sessionStorage.getItem("v54Yenilendi") === "1"; sessionStorage.setItem("v54Yenilendi", "1"); } catch (_) {}
   if (!yenilendi) { showToast("Sunucu güncellenmiş; program yenileniyor…"); setTimeout(() => location.reload(), 1500); }
 }
@@ -3398,12 +3400,12 @@ function v40Yeniden(hemen) {
 }
 /* v40: yeniden bağlanınca satın alma / depo stoğu / katalog / eşleştirmeler "eski" sayılır:
    ekran açıksa değişenler hemen okunur, değilse ekran açılınca (yalnız değişenler). Bağlantı sağlamken istek yok. */
-let v40SaBayat = false;
+let v40SaBayat = false, v27Bayat = false;
 function v40BayatIsaretle() {
   try { v25Geldi(); } catch (_) {}
   try { v101Geldi(); } catch (_) {}
   try { if (typeof v26 !== "undefined" && v26) { v40SaBayat = true; if (currentView === "purchase") v26Yukle(true).then(() => v26Ciz(false)).catch(() => {}); } } catch (_) {}
-  try { if (typeof v27 !== "undefined" && v27 && currentView === "stock") v27Yukle().then(() => { if (v27Tab === "depo") v27Ciz(false); }).catch(() => {}); } catch (_) {}
+  try { if (typeof v27 !== "undefined" && v27) { if (currentView === "stock") v27Yukle().then(() => { if (v27Tab === "depo") v27Ciz(false); }).catch(() => {}); else v27Bayat = true; } } catch (_) {}
   try { if (typeof v44 !== "undefined" && v44) { v44Bayat = true; v44Yukle(true).then(() => v44Yenile()).catch(() => {}); } } catch (_) {}
 }
 function v40Dondu(zorla) {
@@ -5448,6 +5450,11 @@ async function saveOrderFromForm(allowWarnings = false, allowConflict = false) {
     return;
   }
 
+  // v55: pencerede hiçbir şey değiştirilmediyse sunucuya yazılmaz
+  if (idVal && oldOrder && !orderFormDirty && !pendingOrderPhotoBlob && !orderPhotoRemoveRequested) {
+    closeAllModals(); showToast("Değişiklik yok; kaydedilmedi."); return;
+  }
+
   if (idVal && !allowConflict && v93EditBase) {
     const fresh = await v93FetchOrder(Number(idVal));
     if (fresh && v93OrderSig(fresh) !== v93EditBase) {
@@ -5629,8 +5636,10 @@ async function moveOrderToTrash(id) {
   const order = allOrders.find((o) => o.id === id);
   if (!order || isDeletedOrder(order)) return;
   const cleanDesc = cleanOrderDescription(order);
+  const v55Eski = order.description;
   order.description = `${cleanDesc}${cleanDesc ? " " : ""}[[SIPARISCOP:${Date.now()}]]`;
-  await dbPut("orders", order);
+  try { await dbPut("orders", order); }
+  catch (e) { order.description = v55Eski; rebuildDerivedIndexes(); throw e; }   // v55: kaydedilemezse ekranda yerine döner
 }
 
 const ORDER_TRASH_MS = 30 * 24 * 60 * 60 * 1000;   /* silinen sipariş 30 gün çöp kutusunda kalır */
@@ -5722,7 +5731,8 @@ function confirmDeleteOrder(id) {
   const order = allOrders.find((o) => o.id === id);
   if (!order || isDeletedOrder(order)) return;
   showConfirm(`“${orderNo(order)}” siparişi çöp kutusuna taşınsın mı? 30 gün içinde geri yükleyebilirsin.`, async () => {
-    await moveOrderToTrash(id);
+    try { await moveOrderToTrash(id); }
+    catch (_) { renderOrdersView(); showToast("Sipariş çöp kutusuna taşınamadı; bağlantıyı kontrol edip tekrar deneyin."); return; }   // v55
     await reloadAll();
     closeAllModals();
     renderOrdersView();
@@ -5907,14 +5917,14 @@ function bindOrderEvents() {
     const ids = Array.from(selectedOrderIds);
     if (!ids.length) return showToast("Önce sipariş seçin.");
     showConfirm(`${ids.length} sipariş çöp kutusuna taşınsın mı? 30 gün içinde geri yükleyebilirsin.`, async () => {
-      let tasinan = 0;
-      try {
-        for (let i = 0; i < ids.length; i += 20) {
-          const parca = ids.slice(i, i + 20);
-          await Promise.all(parca.map((id) => moveOrderToTrash(id).then(() => { tasinan++; })));
-        }
-      } catch (e) { console.warn("Toplu çöp kutusuna taşıma:", e); }
-      selectedOrderIds.clear();
+      let tasinan = 0; const kalan = [];
+      // v55: bir sipariş kaydedilemezse diğerleri yine denenir; kaydedilemeyenler seçili kalır (tekrar denenebilir)
+      for (let i = 0; i < ids.length; i += 20) {
+        const parca = ids.slice(i, i + 20);
+        const sonuc = await Promise.allSettled(parca.map((id) => moveOrderToTrash(id)));
+        sonuc.forEach((r, j) => { if (r.status === "fulfilled") tasinan++; else { kalan.push(parca[j]); console.warn("Toplu çöp kutusuna taşıma:", r.reason); } });
+      }
+      selectedOrderIds.clear(); kalan.forEach((id) => selectedOrderIds.add(id));
       await reloadAll();
       renderOrdersView();
       showToast(tasinan === ids.length ? `${tasinan} sipariş çöp kutusuna taşındı.` : `${tasinan}/${ids.length} sipariş çöp kutusuna taşındı; kalanlar için tekrar deneyin.`);
@@ -6267,7 +6277,7 @@ function bindEntityEvents() {
   document.getElementById("entityForm").addEventListener("input", () => { entityFormDirty = true; });
   document.getElementById("entityForm").addEventListener("change", () => { entityFormDirty = true; });
   document.getElementById("entitySaveBtn").addEventListener("click", saveEntityFromForm);
-  document.getElementById("entityForm").addEventListener("submit", (e) => { e.preventDefault(); saveEntityFromForm(); });
+  document.getElementById("entityForm").addEventListener("submit", (e) => { e.preventDefault(); saveEntityFromForm().catch((er) => console.warn("Kart kaydedilemedi:", er)); });   // v55: uyarıyı dbFail gösterir
   document.getElementById("entityHistoryClose").addEventListener("click", closeAllModals);
 
   document.getElementById("productSearchInput").addEventListener("input", debounce((e) => { productSearch = sanitizeSearchText(e.target.value, 100); e.target.value = productSearch; pageState.products.page = 1; renderProductsView(); }, 140));
@@ -10217,7 +10227,7 @@ function v27SekmeAc(t) {
   ["depo", "tasi", "rapor"].forEach((k) => sec.classList.toggle("v27-on-" + k, v27Tab === k));
   sec.querySelectorAll("[data-v27-tab]").forEach((b) => { const on = b.dataset.v27Tab === v27Tab; b.classList.toggle("active", on); b.setAttribute("aria-selected", on ? "true" : "false"); });
   const alt = document.getElementById("v27Alt"); if (alt) alt.textContent = V27_ALT[v27Tab];
-  if (v27Tab === "depo") v27Ciz(true);
+  if (v27Tab === "depo") { const z = v27Bayat; v27Bayat = false; v27Ciz(z); }   // v55: stok canlı gelir; yalnız bağlantı koptuysa sunucuya sorulur
   if (v27Tab === "tasi") v27TasiCiz();
   if (v27Tab === "rapor") v29RaporCiz();
   v27TasiSekme();
