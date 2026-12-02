@@ -20,7 +20,7 @@
 <title>PRONTO — Sipariş Takibi</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'"><!-- v54: yazı tipi ekranı bekletmez -->
 <style>
 /* ===================== TOKENS =====================
    Tema: yumuşak cam (glass) + sıcak altın vurgu.
@@ -3157,6 +3157,7 @@ function applyStoreData(store, data) {
    - Veritabanı tarafı (updated_at + silme izi) kurulu değilse eski yönteme döner.
    ======================================================= */
 let deltaMode = false;
+const v54Degisen = {};   // v54: son okumada gerçekten değişen satır sayısı (-1 = tamamı okundu)
 const DELTA_OVERLAP_MS = 2 * 60 * 1000;      // aynı anda biten işlemler kaçmasın
 const CACHE_MAX_AGE_MS = 25 * 24 * 3600e3;   // silme izleri 30 gün tutulur
 const syncCursors = {};                       // store -> { rowAt, delAt, fetchedAt }
@@ -3194,12 +3195,48 @@ function scheduleCacheSave() {
 const isoMinus = (iso, ms) => new Date(Date.parse(iso) - ms).toISOString();
 const maxIso = (a, b) => (!a ? b : !b ? a : (a > b ? a : b));
 
-async function detectDeltaMode() {
-  try {
-    const { error } = await supa.from("pronto_deletions").select("row_id").limit(1);
-    deltaMode = !error;
-  } catch (_) { deltaMode = false; }
+/* v54: "tablo / sütun var mı" kontrolleri hatırlanır. Açılış bunları beklemez; arka planda yine sorulur,
+   sunucuda kurulum değişmişse (yeni SQL) kayıt güncellenip program bir kez yenilenir. */
+const V54_ALGILA = "pronto_algila_v1";
+const v54Kesin = (e) => /does not exist|schema cache|42P01|42703|PGRST2\d\d/i.test(String((e && e.message) || "") + " " + String((e && e.code) || ""));
+async function v54AlgilaSor() {
+  const q = async (f) => { try { const { error } = await f(); return error ? (v54Kesin(error) ? false : null) : true; } catch (_) { return null; } };   // null = bilinmiyor (bağlantı)
+  const [delta, v105, v48] = await Promise.all([
+    q(() => supa.from("pronto_deletions").select("row_id").limit(1)),
+    q(() => supa.from("orders").select("ssh_ana_id").limit(1)),
+    q(() => supa.from("orders").select("olcu,yon,teklif_no").limit(1))]);
+  return { delta, v105, v48 };
+}
+function v54AlgilaUygula(a) {
+  deltaMode = !!a.delta;
   if (deltaMode) Object.keys(STORE_COLUMNS).forEach((k) => { if (!STORE_COLUMNS[k].includes("updated_at")) STORE_COLUMNS[k] += ",updated_at"; });
+  v105Acik = !!a.v105;
+  if (v105Acik && !/ssh_ana_id/.test(STORE_COLUMNS.orders)) STORE_COLUMNS.orders += ",teklif_id,montaj,nakliye,teslim_yeri,ssh,ssh_ana_id";
+  v48Acik = !!a.v48;
+  if (v48Acik && !/teklif_no/.test(STORE_COLUMNS.orders)) STORE_COLUMNS.orders = STORE_COLUMNS.orders.replace(",updated_at", "") + ",olcu,yon,teklif_no" + (/updated_at/.test(STORE_COLUMNS.orders) ? ",updated_at" : "");
+  document.getElementById("f_olcuWrap")?.classList.toggle("hidden-v105", !v48Acik);
+  document.getElementById("f_yonWrap")?.classList.toggle("hidden-v105", !v48Acik);
+  v105ArayuzKur();
+}
+async function v54Algila() {
+  let k = null; try { k = JSON.parse(localStorage.getItem(V54_ALGILA) || "null"); } catch (_) {}
+  if (k && typeof k.delta === "boolean" && typeof k.v105 === "boolean" && typeof k.v48 === "boolean") {
+    v54AlgilaUygula(k);
+    setTimeout(() => { v54AlgilaDogrula(k).catch(() => {}); }, 3000);
+    return;
+  }
+  const a = await v54AlgilaSor();
+  const t = { delta: a.delta === true, v105: a.v105 === true, v48: a.v48 === true };
+  v54AlgilaUygula(t);
+  if (a.delta !== null && a.v105 !== null && a.v48 !== null) { try { localStorage.setItem(V54_ALGILA, JSON.stringify(t)); } catch (_) {} }
+}
+async function v54AlgilaDogrula(k) {
+  const a = await v54AlgilaSor();
+  const t = { delta: a.delta ?? k.delta, v105: a.v105 ?? k.v105, v48: a.v48 ?? k.v48 };
+  if (t.delta === k.delta && t.v105 === k.v105 && t.v48 === k.v48) return;
+  try { localStorage.setItem(V54_ALGILA, JSON.stringify(t)); } catch (_) {}
+  let yenilendi = false; try { yenilendi = sessionStorage.getItem("v54Yenilendi") === "1"; sessionStorage.setItem("v54Yenilendi", "1"); } catch (_) {}
+  if (!yenilendi) { showToast("Sunucu güncellenmiş; program yenileniyor…"); setTimeout(() => location.reload(), 1500); }
 }
 
 async function fetchRowsSince(store, since) {
@@ -3234,8 +3271,8 @@ async function getAll(store) {
     && (cached.cols || "") === (STORE_COLUMNS[store] || "");   // sütunlar değiştiyse (yeni kurulum) bir kez tamamı alınır
   if (!fresh) {
     /* İlk açılış (veya çok eski önbellek): bir kez tamamını al */
-    const rows = await getAllFull(store);
-    const dels = await fetchDeletionsSince(store, null);
+    const [rows, dels] = await Promise.all([getAllFull(store), fetchDeletionsSince(store, null)]);
+    v54Degisen[store] = -1;
     syncCursors[store] = {
       rowAt: rows.reduce((m, r) => maxIso(m, r.updated_at), null) || new Date(0).toISOString(),
       delAt: dels.reduce((m, d) => maxIso(m, d.deleted_at), null),
@@ -3246,17 +3283,21 @@ async function getAll(store) {
   }
   /* Sonraki açılışlar: sadece değişenler + silinenler */
   const byId = new Map(cached.rows.map((r) => [r.id, r]));
-  const changed = await fetchRowsSince(store, isoMinus(cached.rowAt, DELTA_OVERLAP_MS));
-  for (const r of changed) byId.set(Number(r.id), fromRow(store, r));
-  const dels = await fetchDeletionsSince(store, cached.delAt ? isoMinus(cached.delAt, DELTA_OVERLAP_MS) : isoMinus(cached.rowAt, DELTA_OVERLAP_MS));
-  for (const d of dels) byId.delete(Number(d.row_id));
+  const [changed, dels] = await Promise.all([
+    fetchRowsSince(store, isoMinus(cached.rowAt, DELTA_OVERLAP_MS)),
+    fetchDeletionsSince(store, cached.delAt ? isoMinus(cached.delAt, DELTA_OVERLAP_MS) : isoMinus(cached.rowAt, DELTA_OVERLAP_MS))]);
+  let degisen = 0;
+  for (const r of changed) { const id = Number(r.id), yeni = fromRow(store, r), eski = byId.get(id); if (!eski || JSON.stringify(eski) !== JSON.stringify(yeni)) degisen++; byId.set(id, yeni); }
+  for (const d of dels) { if (byId.delete(Number(d.row_id))) degisen++; }
+  v54Degisen[store] = degisen;
   syncCursors[store] = {
     rowAt: changed.reduce((m, r) => maxIso(m, r.updated_at), cached.rowAt),
     delAt: dels.reduce((m, d) => maxIso(m, d.deleted_at), cached.delAt),
     fetchedAt: cached.fetchedAt
   };
   const rows = Array.from(byId.values()).sort((x, y) => x.id - y.id);
-  cachePut(store, { rows, ...syncCursors[store] });
+  // v54: hiçbir şey değişmediyse önbellek yeniden yazılmaz
+  if (degisen || syncCursors[store].rowAt !== cached.rowAt || syncCursors[store].delAt !== cached.delAt) cachePut(store, { rows, ...syncCursors[store] });
   return rows;
 }
 
@@ -3951,13 +3992,28 @@ function initLockScreen() {
    ======================================================= */
 async function startApp() {
   try {
-    await detectDeltaMode();
-    await v105Algila();
+    await v54Algila();
+    /* v54: bilgisayarda kayıtlı liste sunucu beklenmeden gösterilir; sonra yalnız değişenler gelir */
+    let erken = false;
+    if (deltaMode) {
+      try {
+        const c = await cacheGet("orders");
+        if (c && Array.isArray(c.rows) && c.rows.length && c.rowAt && (c.cols || "") === (STORE_COLUMNS.orders || "") && (Date.now() - (c.fetchedAt || 0)) < CACHE_MAX_AGE_MS) {
+          applyStoreData("orders", c.rows); renderOrdersView(); erken = true;
+        }
+      } catch (_) {}
+    }
     await reloadStore("orders");
+    const n0 = allOrders.length;
     await cleanupExpiredDeletedOrders();
-    renderOrdersView();
+    if (!erken || v54Degisen.orders !== 0 || allOrders.length !== n0) renderOrdersView();
   } catch (e) {
     const msg = String((e && e.message) || e);
+    /* v54: hatırlanan kurulum bilgisi eskimiş olabilir (sütun kaldırılmış): bilgi silinip bir kez yeniden açılır */
+    if (v54Kesin(e)) {
+      let yenilendi = false; try { yenilendi = sessionStorage.getItem("v54Yenilendi") === "1"; } catch (_) {}
+      if (!yenilendi) { try { localStorage.removeItem(V54_ALGILA); sessionStorage.setItem("v54Yenilendi", "1"); } catch (_) {} location.reload(); return; }
+    }
     if (/does not exist|schema cache|relation/i.test(msg)) {
       showBlockingMessage(
         "Veritabanı tabloları bulunamadı",
@@ -3985,8 +4041,7 @@ async function startApp() {
   Promise.all(["products", "customers", "suppliers"].map((store) => reloadStore(store)))
     .then(async () => {
       await cleanupExpiredDeletedProducts();
-      refreshDatalists(true);
-      if (currentView === "orders") renderOrdersView();
+      refreshDatalists(true);   // v54: sipariş listesi bu listelere bağlı değil; yeniden çizilmez
     })
     .catch((e) => console.error("Arka plan veri yükleme hatası:", e));
 }
@@ -4315,6 +4370,7 @@ function renderOrdersView() {
   const emptyStateText = document.getElementById("emptyStateText");
 
   if (list.length === 0) {
+    v54SayfaIds = [];
     emptyState.classList.remove("hidden");
     document.getElementById("ordersTableBody").innerHTML = "";
     cardsWrap.innerHTML = "";
@@ -4329,6 +4385,7 @@ function renderOrdersView() {
 
   const groupedList = buildOrderGroups(list);
   const info = paginate(groupedList, "orders");
+  v54SayfaIds = info.items.flatMap((g) => g.ids);
   renderOrdersTable(info.items);
   renderOrdersCards(info.items);
   renderPagination("ordersPagination", info, "orders", renderOrdersView);
@@ -4507,7 +4564,9 @@ function openOrderGroupModal(groupKey) {
 }
 
 
+let v54SayfaIds = null;   // v54: son çizimde sayfadaki siparişler (gruplama ikinci kez yapılmaz)
 function currentPageOrderIds() {
+  if (v54SayfaIds) return v54SayfaIds;
   return paginate(buildOrderGroups(getFilteredOrders()), "orders").items.flatMap((g) => g.ids);
 }
 function updateSelectAllState() {
@@ -5964,7 +6023,14 @@ async function v102KilitKontrol(type, entity) {
 /* =======================================================
    VARLIK GEÇMİŞİ (Müşteri/Tedarikçi/Ürün detay + siparişleri)
    ======================================================= */
-function normName(s) { return (s || "").trim().toLocaleUpperCase("tr-TR"); }
+/* v54: aynı ad bir kez büyük harfe çevrilir (liste her çizildiğinde binlerce kez çevriliyordu) */
+const v54AdOnbellek = new Map();
+function normName(s) {
+  s = s == null ? "" : String(s);
+  let v = v54AdOnbellek.get(s);
+  if (v === undefined) { v = s.trim().toLocaleUpperCase("tr-TR"); if (v54AdOnbellek.size > 20000) v54AdOnbellek.clear(); v54AdOnbellek.set(s, v); }
+  return v;
+}
 
 
 function openEntityHistory(type, id) {
@@ -7926,15 +7992,6 @@ const V105_ETIKET = {
   en: { montaj: { dahil: "Assembly included", haric: "Assembly excluded" }, nakliye: { dahil: "Shipping included", haric: "Shipping excluded" }, teslimYeri: { fabrika: "Ex-works", adres: "Delivered to address" } }
 };
 
-async function v105Algila() {
-  try { const { error } = await supa.from("orders").select("ssh_ana_id").limit(1); v105Acik = !error; } catch (_) { v105Acik = false; }
-  if (v105Acik && !/ssh_ana_id/.test(STORE_COLUMNS.orders)) STORE_COLUMNS.orders += ",teklif_id,montaj,nakliye,teslim_yeri,ssh,ssh_ana_id";
-  try { const { error } = await supa.from("orders").select("olcu,yon,teklif_no").limit(1); v48Acik = !error; } catch (_) { v48Acik = false; }
-  if (v48Acik && !/teklif_no/.test(STORE_COLUMNS.orders)) STORE_COLUMNS.orders = STORE_COLUMNS.orders.replace(",updated_at", "") + ",olcu,yon,teklif_no" + (/updated_at/.test(STORE_COLUMNS.orders) ? ",updated_at" : "");
-  document.getElementById("f_olcuWrap")?.classList.toggle("hidden-v105", !v48Acik);
-  document.getElementById("f_yonWrap")?.classList.toggle("hidden-v105", !v48Acik);
-  v105ArayuzKur();
-}
 function v105ArayuzKur() {
   document.getElementById("f_sartWrap")?.classList.toggle("hidden-v105", !v105Acik);
   document.getElementById("f_shipmentTypeWrap")?.classList.toggle("hidden-v105", v105Acik);
@@ -12055,7 +12112,7 @@ async function v49RenkKopya() {
 /* ===== v48: Ölçü · Yön · Sipariş no ayrı alanlarda (sunucu: pronto-olcu-yon.sql) =====
    Sütunlar kuruluysa (v48Acik) alanlardan okunur ve formdan yazılır. Kurulu değilse eski açıklama metninden ayrıştırılır;
    böylece SQL çalıştırılmadan önce de ekran ve PDF aynı görünür. Yalnız okuma; ek istek yok (algılama açılıştaki kontrole eklendi). */
-var v48Acik;   // açılıştaki kontrol (v105Algila) doldurur
+var v48Acik;   // açılıştaki kontrol (v54Algila) doldurur
 function v48Parca(o, ad) {
   const m = String((o && o.description) || "").match(new RegExp("(?:^|·)\\s*" + ad + ":\\s*([^·\\[\\]]+)"));
   return m ? m[1].trim() : "";
